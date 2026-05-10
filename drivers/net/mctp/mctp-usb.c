@@ -138,67 +138,67 @@ static void mctp_usb_handle_tx_urb_status(struct mctp_usb *mctp_usb,
 /**
  * mctp_usb_handle_tx_sync_error - Handle synchronous TX error statistics
  * @mctp_usb: MCTP USB device
- * @dest_eid: Destination EID from MCTP header
+ * @stat_eid: EID for stats (0-255) or MCTP_EID_UNKNOWN (256) for batch/unknown
  * @error_code: Error code from URB submission
  *
  * Maps synchronous TX errors (URB submission failures) to per-EID statistics.
- * Unlike async URB completion errors, these can be attributed to a specific
- * destination EID since the packet header is still available.
+ * For single-packet TX, use the MCTP destination EID from the header.
+ * For batched TX, pass MCTP_EID_UNKNOWN when no per-packet EID applies.
  * Only handles valid USB error codes per USB subsystem specification.
  */
 static void mctp_usb_handle_tx_sync_error(struct mctp_usb *mctp_usb,
-					   u8 dest_eid,
+					   unsigned int stat_eid,
 					   int error_code)
 {
 	switch (error_code) {
 	/* Valid USB error codes only */
 	case -ENOMEM:
-		MCTP_STAT_INC(mctp_usb, dest_eid, tx_drop_no_memory);
+		MCTP_STAT_INC(mctp_usb, stat_eid, tx_drop_no_memory);
 		break;
 	case -EBUSY:
-		MCTP_STAT_INC(mctp_usb, dest_eid, tx_drop_ebusy);
+		MCTP_STAT_INC(mctp_usb, stat_eid, tx_drop_ebusy);
 		break;
 	case -ENODEV:
-		MCTP_STAT_INC(mctp_usb, dest_eid, tx_drop_enodev);
+		MCTP_STAT_INC(mctp_usb, stat_eid, tx_drop_enodev);
 		break;
 	case -ENOENT:
-		MCTP_STAT_INC(mctp_usb, dest_eid, tx_drop_enoent);
+		MCTP_STAT_INC(mctp_usb, stat_eid, tx_drop_enoent);
 		break;
 	case -ENXIO:
-		MCTP_STAT_INC(mctp_usb, dest_eid, tx_drop_enxio);
+		MCTP_STAT_INC(mctp_usb, stat_eid, tx_drop_enxio);
 		break;
 	case -EINVAL:
-		MCTP_STAT_INC(mctp_usb, dest_eid, tx_drop_einval);
+		MCTP_STAT_INC(mctp_usb, stat_eid, tx_drop_einval);
 		break;
 	case -EXDEV:
-		MCTP_STAT_INC(mctp_usb, dest_eid, tx_drop_exdev);
+		MCTP_STAT_INC(mctp_usb, stat_eid, tx_drop_exdev);
 		break;
 	case -EFBIG:
-		MCTP_STAT_INC(mctp_usb, dest_eid, tx_drop_efbig);
+		MCTP_STAT_INC(mctp_usb, stat_eid, tx_drop_efbig);
 		break;
 	case -EPIPE:
-		MCTP_STAT_INC(mctp_usb, dest_eid, tx_drop_epipe);
+		MCTP_STAT_INC(mctp_usb, stat_eid, tx_drop_epipe);
 		break;
 	case -EMSGSIZE:
-		MCTP_STAT_INC(mctp_usb, dest_eid, tx_drop_emsgsize);
+		MCTP_STAT_INC(mctp_usb, stat_eid, tx_drop_emsgsize);
 		break;
 	case -ENOSPC:
-		MCTP_STAT_INC(mctp_usb, dest_eid, tx_drop_enospc);
+		MCTP_STAT_INC(mctp_usb, stat_eid, tx_drop_enospc);
 		break;
 	case -ESHUTDOWN:
-		MCTP_STAT_INC(mctp_usb, dest_eid, tx_drop_eshutdown);
+		MCTP_STAT_INC(mctp_usb, stat_eid, tx_drop_eshutdown);
 		break;
 	case -EPERM:
-		MCTP_STAT_INC(mctp_usb, dest_eid, tx_drop_eperm);
+		MCTP_STAT_INC(mctp_usb, stat_eid, tx_drop_eperm);
 		break;
 	case -EHOSTUNREACH:
-		MCTP_STAT_INC(mctp_usb, dest_eid, tx_drop_ehostunreach);
+		MCTP_STAT_INC(mctp_usb, stat_eid, tx_drop_ehostunreach);
 		break;
 	case -ENOEXEC:
-		MCTP_STAT_INC(mctp_usb, dest_eid, tx_drop_enoexec);
+		MCTP_STAT_INC(mctp_usb, stat_eid, tx_drop_enoexec);
 		break;
 	default:
-		MCTP_STAT_INC(mctp_usb, dest_eid, tx_drop_urb_error);
+		MCTP_STAT_INC(mctp_usb, stat_eid, tx_drop_urb_error);
 		break;
 	}
 }
@@ -1276,6 +1276,9 @@ static struct usb_driver mctp_usb_driver = {
 	.probe		= mctp_usb_probe,
 	.disconnect	= mctp_usb_disconnect,
 };
+
+/* One .ko when CONFIG_MCTP_TRANSPORT_USB=m: error-inject is not a separate module. */
+#include "mctp-usb-error-inject.c"
 
 static int __init mctp_usb_init(void)
 {
