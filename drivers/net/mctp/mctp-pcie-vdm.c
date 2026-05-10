@@ -359,3 +359,6 @@ void mctp_pcie_vdm_remove_dev(struct net_device *vdm_dev)
 	}
 }
 EXPORT_SYMBOL_GPL(mctp_pcie_vdm_remove_dev);
+
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("MCTP PCIe VDM transport (DSP0238) helpers");

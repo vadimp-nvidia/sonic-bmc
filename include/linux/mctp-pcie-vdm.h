@@ -8,10 +8,11 @@
 #ifndef __LINUX_MCTP_PCIE_VDM_H
 #define __LINUX_MCTP_PCIE_VDM_H
 
+#include <linux/kconfig.h>
 #include <linux/device.h>
 #include <linux/notifier.h>
 
-#ifdef CONFIG_MCTP_TRANSPORT_PCIE_VDM
+#if IS_ENABLED(CONFIG_MCTP_TRANSPORT_PCIE_VDM)
 
 /**
  * @send_packet: referenced to send packets with PCIe VDM header packed.
@@ -32,5 +33,5 @@ struct net_device *mctp_pcie_vdm_add_dev(struct device *dev,
 void mctp_pcie_vdm_receive_packet(struct net_device *ndev);
 void mctp_pcie_vdm_remove_dev(struct net_device *ndev);
 
-#endif	/* CONFIG_MCTP_TRANSPORT_PCIE_VDM */
-#endif	/* __LINUX_MCTP_PCIE_VDM_H */
+#endif /* IS_ENABLED(CONFIG_MCTP_TRANSPORT_PCIE_VDM) */
+#endif /* __LINUX_MCTP_PCIE_VDM_H */
