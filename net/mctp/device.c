@@ -19,6 +19,8 @@
 #include <net/mctpdevice.h>
 #include <net/sock.h>
 
+#include <trace/events/mctp.h>
+
 struct mctp_dump_cb {
 	unsigned long ifindex;
 	size_t a_idx;
@@ -39,6 +41,7 @@ struct mctp_dev *__mctp_dev_get(const struct net_device *dev)
 			return NULL;
 	return mdev;
 }
+EXPORT_SYMBOL_GPL(__mctp_dev_get);
 
 /* Returned mctp_dev does not have refcount incremented. The returned pointer
  * remains live while rtnl_lock is held, as that prevents mctp_unregister()
@@ -219,12 +222,16 @@ static int mctp_rtm_newaddr(struct sk_buff *skb, struct nlmsghdr *nlh,
 		return -EINVAL;
 
 	/* Prevent duplicates. Under RTNL so don't need to lock for reading */
-	if (memchr(mdev->addrs, addr->s_addr, mdev->num_addrs))
+	if (memchr(mdev->addrs, addr->s_addr, mdev->num_addrs)) {
+		netdev_dbg(dev, "MCTP: address %u already exists\n", addr->s_addr);
 		return -EEXIST;
+	}
 
 	tmp_addrs = kmalloc(mdev->num_addrs + 1, GFP_KERNEL);
-	if (!tmp_addrs)
+	if (!tmp_addrs) {
+		netdev_dbg(dev, "MCTP: failed to allocate memory for address %u\n", addr->s_addr);
 		return -ENOMEM;
+	}
 	memcpy(tmp_addrs, mdev->addrs, mdev->num_addrs);
 	tmp_addrs[mdev->num_addrs] = addr->s_addr;
 
@@ -236,6 +243,9 @@ static int mctp_rtm_newaddr(struct sk_buff *skb, struct nlmsghdr *nlh,
 
 	kfree(tmp_addrs);
 
+	netdev_dbg(dev, "MCTP: address %u added (total %u addresses)\n",
+		   addr->s_addr, mdev->num_addrs);
+	trace_mctp_address_add(dev, addr->s_addr);
 	mctp_addr_notify(mdev, addr->s_addr, RTM_NEWADDR, skb, nlh);
 	mctp_route_add_local(mdev, addr->s_addr);
 
@@ -279,8 +289,10 @@ static int mctp_rtm_deladdr(struct sk_buff *skb, struct nlmsghdr *nlh,
 		return -ENODEV;
 
 	pos = memchr(mdev->addrs, addr->s_addr, mdev->num_addrs);
-	if (!pos)
+	if (!pos) {
+		netdev_dbg(dev, "MCTP: address %u not found for deletion\n", addr->s_addr);
 		return -ENOENT;
+	}
 
 	rc = mctp_route_remove_local(mdev, addr->s_addr);
 	// we can ignore -ENOENT in the case a route was already removed
@@ -292,6 +304,9 @@ static int mctp_rtm_deladdr(struct sk_buff *skb, struct nlmsghdr *nlh,
 	mdev->num_addrs--;
 	spin_unlock_irqrestore(&mdev->addrs_lock, flags);
 
+	netdev_dbg(dev, "MCTP: address %u deleted (remaining %u addresses)\n",
+		   addr->s_addr, mdev->num_addrs);
+	trace_mctp_address_del(dev, addr->s_addr);
 	mctp_addr_notify(mdev, addr->s_addr, RTM_DELADDR, skb, nlh);
 
 	return 0;
@@ -305,11 +320,27 @@ void mctp_dev_hold(struct mctp_dev *mdev)
 void mctp_dev_put(struct mctp_dev *mdev)
 {
 	if (mdev && refcount_dec_and_test(&mdev->refs)) {
+		unsigned int i;
+		struct mctp_nf_track_entry *entry;
+		struct hlist_node *tmp;
+
+		spin_lock_bh(&mdev->nf_track.lock);
+		for (i = 0; i < MCTP_NF_TRACK_BUCKETS; i++) {
+			hlist_for_each_entry_safe(entry, tmp,
+						  &mdev->nf_track.buckets[i],
+						  node) {
+				hlist_del(&entry->node);
+				kfree(entry);
+			}
+		}
+		spin_unlock_bh(&mdev->nf_track.lock);
+
 		kfree(mdev->addrs);
 		dev_put(mdev->dev);
 		kfree_rcu(mdev, rcu);
 	}
 }
+EXPORT_SYMBOL_GPL(mctp_dev_put);
 
 void mctp_dev_release_key(struct mctp_dev *dev, struct mctp_sk_key *key)
 	__must_hold(&key->lock)
@@ -332,6 +363,7 @@ void mctp_dev_set_key(struct mctp_dev *dev, struct mctp_sk_key *key)
 static struct mctp_dev *mctp_add_dev(struct net_device *dev)
 {
 	struct mctp_dev *mdev;
+	unsigned int i;
 
 	ASSERT_RTNL();
 
@@ -340,8 +372,13 @@ static struct mctp_dev *mctp_add_dev(struct net_device *dev)
 		return ERR_PTR(-ENOMEM);
 
 	spin_lock_init(&mdev->addrs_lock);
+	spin_lock_init(&mdev->nf_track.lock);
+	for (i = 0; i < MCTP_NF_TRACK_BUCKETS; i++)
+		INIT_HLIST_HEAD(&mdev->nf_track.buckets[i]);
+	mdev->nf_track.count = 0;
 
 	mdev->net = mctp_default_net(dev_net(dev));
+	mdev->key_lifetime = MCTP_DEFAULT_LIFETIME;
 
 	/* associate to net_device */
 	refcount_set(&mdev->refs, 1);
@@ -350,6 +387,8 @@ static struct mctp_dev *mctp_add_dev(struct net_device *dev)
 	dev_hold(dev);
 	mdev->dev = dev;
 
+	netdev_dbg(dev, "MCTP: device registered (net %u)\n", mdev->net);
+	trace_mctp_device_register(dev, mdev->net);
 	return mdev;
 }
 
@@ -362,6 +401,8 @@ static int mctp_fill_link_af(struct sk_buff *skb,
 	if (!mdev)
 		return -ENODATA;
 	if (nla_put_u32(skb, IFLA_MCTP_NET, mdev->net))
+		return -EMSGSIZE;
+	if (nla_put_u8(skb, IFLA_MCTP_PHYS_BINDING, mdev->binding))
 		return -EMSGSIZE;
 	return 0;
 }
@@ -377,6 +418,7 @@ static size_t mctp_get_link_af_size(const struct net_device *dev,
 	if (!mdev)
 		return 0;
 	ret = nla_total_size(4); /* IFLA_MCTP_NET */
+	ret += nla_total_size(1); /* IFLA_MCTP_PHYS_BINDING */
 	mctp_dev_put(mdev);
 	return ret;
 }
@@ -424,6 +466,8 @@ static void mctp_unregister(struct net_device *dev)
 	if (!mdev)
 		return;
 
+	netdev_dbg(dev, "MCTP: device unregistering (%u addresses)\n", mdev->num_addrs);
+	trace_mctp_device_unregister(dev);
 	RCU_INIT_POINTER(mdev->dev->mctp_ptr, NULL);
 
 	mctp_route_remove_dev(mdev);
@@ -472,7 +516,8 @@ static int mctp_dev_notify(struct notifier_block *this, unsigned long event,
 }
 
 static int mctp_register_netdevice(struct net_device *dev,
-				   const struct mctp_netdev_ops *ops)
+				   const struct mctp_netdev_ops *ops,
+				   enum mctp_phys_binding binding)
 {
 	struct mctp_dev *mdev;
 
@@ -481,17 +526,19 @@ static int mctp_register_netdevice(struct net_device *dev,
 		return PTR_ERR(mdev);
 
 	mdev->ops = ops;
+	mdev->binding = binding;
 
 	return register_netdevice(dev);
 }
 
 int mctp_register_netdev(struct net_device *dev,
-			 const struct mctp_netdev_ops *ops)
+			 const struct mctp_netdev_ops *ops,
+			 enum mctp_phys_binding binding)
 {
 	int rc;
 
 	rtnl_lock();
-	rc = mctp_register_netdevice(dev, ops);
+	rc = mctp_register_netdevice(dev, ops, binding);
 	rtnl_unlock();
 
 	return rc;
@@ -503,6 +550,20 @@ void mctp_unregister_netdev(struct net_device *dev)
 	unregister_netdev(dev);
 }
 EXPORT_SYMBOL_GPL(mctp_unregister_netdev);
+
+void mctp_dev_set_timeout(struct net_device *dev, unsigned int timeout_ms)
+{
+	struct mctp_dev *mdev;
+
+	rtnl_lock();
+	mdev = mctp_dev_get_rtnl(dev);
+	if (mdev) {
+		mdev->key_lifetime = msecs_to_jiffies(timeout_ms);
+		netdev_info(dev, "MCTP timeout set to %u ms\n", timeout_ms);
+	}
+	rtnl_unlock();
+}
+EXPORT_SYMBOL_GPL(mctp_dev_set_timeout);
 
 static struct rtnl_af_ops mctp_af_ops = {
 	.family = AF_MCTP,

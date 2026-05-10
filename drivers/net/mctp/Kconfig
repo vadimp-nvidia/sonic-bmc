@@ -47,6 +47,40 @@ config MCTP_TRANSPORT_I3C
 	  A MCTP protocol network device is created for each I3C bus
 	  having a "mctp-controller" devicetree property.
 
+config MCTP_TRANSPORT_SPI
+	tristate "MCTP Over SPI Transprt"
+	help
+	  This is in Kernel mode Mctp Over Spi Driver.
+
+config MCTP_TRANSPORT_USB
+	tristate "MCTP USB transport"
+	depends on USB
+	help
+	  Provides a driver to access MCTP devices over USB transport,
+	  defined by DMTF specification DSP0283.
+
+	  MCTP-over-USB interfaces are peer-to-peer, so each interface
+	  represents a physical connection to one remote MCTP endpoint.
+
+	  The driver supports TX packet batching, which can be controlled
+	  at runtime via sysfs (/sys/class/net/mctpusb*/tx_batching).
+	  Batching reduces USB overhead by packing multiple packets into
+	  a single USB bulk transfer (up to 512 bytes).
+
+config MCTP_TRANSPORT_PCIE_VDM
+	tristate "MCTP PCIe VDM transport"
+	depends on PCI
+	select MCTP_FLOWS
+	help
+	  Provides a driver to access MCTP devices over PCIe VDM transport,
+	  from DMTF specification DSP0238.
+config NVIDIA_OPTEE_VROT
+	tristate "NVIDIA OPTEE VROT support"
+	depends on OPTEE
+	help
+	  Enable support for NVIDIA OPTEE VRoT. Select this option if you want
+	  to use the NVIDIA VRoT functionality running on OPTEE.
+
 endmenu
 
 endif

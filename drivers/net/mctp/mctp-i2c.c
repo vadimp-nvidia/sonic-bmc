@@ -22,16 +22,22 @@
 #include <linux/i2c.h>
 #include <linux/i2c-mux.h>
 #include <linux/if_arp.h>
+#include <linux/ethtool.h>
+#include <linux/delay.h>
+
 #include <net/mctp.h>
 #include <net/mctpdevice.h>
 
+#include "mctp-i2c-error-inject.h"
+#include "mctp-stats.h"
+#include <trace/events/mctp.h>
+
 /* byte_count is limited to u8 */
-#define MCTP_I2C_MAXBLOCK 255
+#include "mctp-i2c-internal.h"
+
 /* One byte is taken by source_slave */
 #define MCTP_I2C_MAXMTU (MCTP_I2C_MAXBLOCK - 1)
 #define MCTP_I2C_MINMTU (64 + 4)
-/* Allow space for dest_address, command, byte_count, data, PEC */
-#define MCTP_I2C_BUFSZ (3 + MCTP_I2C_MAXBLOCK + 1)
 #define MCTP_I2C_MINLEN 8
 #define MCTP_I2C_COMMANDCODE 0x0f
 #define MCTP_I2C_TX_WORK_LEN 100
@@ -39,6 +45,11 @@
 #define MCTP_I2C_TX_QUEUE_LEN 1100
 
 #define MCTP_I2C_OF_PROP "mctp-controller"
+
+#define NACK_RETRY_MAX           100
+#define NACK_RETRY_DELAY_MAX_US  1000
+#define NACK_RETRY_DELAY_SLACK_US 1000
+#define NACK_RETRY_ADDR_DISABLED 0xFFFFFFFF
 
 enum {
 	MCTP_I2C_FLOW_STATE_NEW = 0,
@@ -52,36 +63,6 @@ enum {
  */
 static DEFINE_MUTEX(driver_clients_lock);
 static LIST_HEAD(driver_clients);
-
-struct mctp_i2c_client;
-
-/* The netdev structure. One of these per I2C adapter. */
-struct mctp_i2c_dev {
-	struct net_device *ndev;
-	struct i2c_adapter *adapter;
-	struct mctp_i2c_client *client;
-	struct list_head list; /* For mctp_i2c_client.devs */
-
-	size_t rx_pos;
-	u8 rx_buffer[MCTP_I2C_BUFSZ];
-	struct completion rx_done;
-
-	struct task_struct *tx_thread;
-	wait_queue_head_t tx_wq;
-	struct sk_buff_head tx_queue;
-	u8 tx_scratch[MCTP_I2C_BUFSZ];
-
-	/* A fake entry in our tx queue to perform an unlock operation */
-	struct sk_buff unlock_marker;
-
-	/* Spinlock protects i2c_lock_count, release_count, allow_rx */
-	spinlock_t lock;
-	int i2c_lock_count;
-	int release_count;
-	/* Indicates that the netif is ready to receive incoming packets */
-	bool allow_rx;
-
-};
 
 /* The i2c client structure. One per hardware i2c bus at the top of the
  * mux tree, shared by multiple netdevs
@@ -177,8 +158,7 @@ static struct mctp_i2c_client *mctp_i2c_new_client(struct i2c_client *client)
 	return mcli;
 err:
 	if (mcli) {
-		if (mcli->client)
-			i2c_unregister_device(mcli->client);
+		i2c_unregister_device(mcli->client);
 		kfree(mcli);
 	}
 	return ERR_PTR(rc);
@@ -235,8 +215,12 @@ static int mctp_i2c_slave_cb(struct i2c_client *client,
 
 	spin_lock_irqsave(&mcli->sel_lock, flags);
 	midev = mcli->sel;
-	if (midev)
+	if (midev) {
 		dev_hold(midev->ndev);
+		/* Track early exit if RX not allowed */
+		if (!midev->allow_rx)
+			MCTP_STAT_INC(midev, MCTP_EID_UNKNOWN, rx_early_exit_no_rx);
+	}
 	spin_unlock_irqrestore(&mcli->sel_lock, flags);
 
 	if (!midev)
@@ -249,6 +233,7 @@ static int mctp_i2c_slave_cb(struct i2c_client *client,
 			midev->rx_pos++;
 		} else {
 			midev->ndev->stats.rx_over_errors++;
+			trace_mctp_transport_error("i2c", midev->ndev, "rx_over_errors", midev->rx_pos);
 		}
 
 		break;
@@ -283,6 +268,7 @@ static int mctp_i2c_recv(struct mctp_i2c_dev *midev)
 	/* + 1 for the PEC */
 	if (midev->rx_pos < MCTP_I2C_MINLEN + 1) {
 		ndev->stats.rx_length_errors++;
+		trace_mctp_transport_error("i2c", ndev, "rx_short_packet", midev->rx_pos);
 		return -EINVAL;
 	}
 	/* recvlen excludes PEC */
@@ -291,11 +277,18 @@ static int mctp_i2c_recv(struct mctp_i2c_dev *midev)
 	hdr = (void *)midev->rx_buffer;
 	if (hdr->command != MCTP_I2C_COMMANDCODE) {
 		ndev->stats.rx_dropped++;
+		/* UNKNOWN: Command byte checked before MCTP header can be read */
+		MCTP_STAT_INC(midev, MCTP_EID_UNKNOWN, rx_drop_invalid_cmd);
+		netdev_dbg(ndev, "MCTP I2C: invalid command code 0x%02x\n", hdr->command);
+		trace_mctp_transport_error("i2c", ndev, "invalid_command_code", hdr->command);
 		return -EINVAL;
 	}
 
 	if (hdr->byte_count + offsetof(struct mctp_i2c_hdr, source_slave) != recvlen) {
 		ndev->stats.rx_length_errors++;
+		netdev_dbg(ndev, "MCTP I2C: length mismatch (byte_count=%u, recvlen=%zu)\n",
+			   hdr->byte_count, recvlen);
+		trace_mctp_transport_error("i2c", ndev, "length_mismatch", hdr->byte_count);
 		return -EINVAL;
 	}
 
@@ -303,12 +296,22 @@ static int mctp_i2c_recv(struct mctp_i2c_dev *midev)
 	calc_pec = i2c_smbus_pec(0, midev->rx_buffer, recvlen);
 	if (pec != calc_pec) {
 		ndev->stats.rx_crc_errors++;
+		/* PEC validation failed - cannot trust header, track as UNKNOWN */
+		MCTP_STAT_INC(midev, MCTP_EID_UNKNOWN, rx_drop_invalid_pec);
+		netdev_dbg(ndev, "MCTP I2C: PEC error (got 0x%02x, expected 0x%02x)\n",
+			   pec, calc_pec);
+		trace_mctp_transport_error("i2c", ndev, "pec_error", pec);
 		return -EINVAL;
 	}
 
 	skb = netdev_alloc_skb(ndev, recvlen);
 	if (!skb) {
+		struct mctp_hdr *mh = (void *)(midev->rx_buffer + sizeof(struct mctp_i2c_hdr));
+		u8 src_eid = mh->src;
+
 		ndev->stats.rx_dropped++;
+		MCTP_STAT_INC(midev, src_eid, rx_drop_no_memory);
+		trace_mctp_transport_error("i2c", ndev, "rx_drop_no_memory", recvlen);
 		return -ENOMEM;
 	}
 
@@ -322,26 +325,57 @@ static int mctp_i2c_recv(struct mctp_i2c_dev *midev)
 	cb->halen = 1;
 	cb->haddr[0] = hdr->source_slave >> 1;
 
-	/* We need to ensure that the netif is not used once netdev
-	 * unregister occurs
+	/* ERROR INJECTION POINT: Fragment drop/corruption
+	 * At this point:
+	 * - I2C header has been removed
+	 * - skb->data points to MCTP header
+	 * - Before packet sent to network stack
+	 * This is the ideal location to inject fragment errors
 	 */
-	spin_lock_irqsave(&midev->lock, flags);
-	if (midev->allow_rx) {
-		reinit_completion(&midev->rx_done);
-		spin_unlock_irqrestore(&midev->lock, flags);
+	if (mctp_i2c_error_inject_fragment(midev, skb)) {
+		struct mctp_hdr *mh = mctp_hdr(skb);
+		u8 src_eid = mh->src;
 
-		status = netif_rx(skb);
-		complete(&midev->rx_done);
-	} else {
-		status = NET_RX_DROP;
-		spin_unlock_irqrestore(&midev->lock, flags);
+		/* Drop this fragment */
+		ndev->stats.rx_dropped++;
+		MCTP_STAT_INC(midev, src_eid, rx_drop_fragment_error);
+		trace_mctp_transport_error("i2c", ndev, "rx_drop_fragment_error", 0);
+		kfree_skb(skb);
+		return 0;
 	}
 
-	if (status == NET_RX_SUCCESS) {
-		ndev->stats.rx_packets++;
-		ndev->stats.rx_bytes += recvlen;
-	} else {
-		ndev->stats.rx_dropped++;
+	/* Capture source EID before skb is consumed by netif_rx */
+	{
+		struct mctp_hdr *mh = mctp_hdr(skb);
+		u8 src_eid = mh->src;
+
+		/* We need to ensure that the netif is not used once netdev
+		 * unregister occurs
+		 */
+		spin_lock_irqsave(&midev->lock, flags);
+		if (midev->allow_rx) {
+			reinit_completion(&midev->rx_done);
+			spin_unlock_irqrestore(&midev->lock, flags);
+
+			status = netif_rx(skb);
+			complete(&midev->rx_done);
+		} else {
+			status = NET_RX_DROP;
+			spin_unlock_irqrestore(&midev->lock, flags);
+		}
+
+		if (status == NET_RX_SUCCESS) {
+			ndev->stats.rx_packets++;
+			ndev->stats.rx_bytes += recvlen;
+			netdev_dbg(ndev, "MCTP I2C: RX success from 0x%02x, %zu bytes\n",
+				hdr->source_slave >> 1, recvlen);
+			trace_mctp_transport_rx("i2c", ndev, hdr->source_slave >> 1, recvlen);
+		} else {
+			ndev->stats.rx_dropped++;
+			MCTP_STAT_INC(midev, src_eid, rx_drop_not_ready);
+			netdev_dbg(ndev, "MCTP I2C: RX dropped, status=%d\n", status);
+			trace_mctp_transport_error("i2c", ndev, "rx_dropped", status);
+		}
 	}
 	return 0;
 }
@@ -478,18 +512,85 @@ static void mctp_i2c_invalidate_tx_flow(struct mctp_i2c_dev *midev,
 		mctp_i2c_unlock_nest(midev);
 }
 
+/* Helper function to perform I2C transfer with retries */
+static int mctp_i2c_transfer_with_retry(struct mctp_i2c_dev *midev,
+					struct i2c_msg *msg, u8 dest_eid)
+{
+	int retries = 0;
+	int rc;
+
+	do {
+		rc = __i2c_transfer(midev->adapter, msg, 1);
+
+		/* Success */
+		if (rc >= 0) {
+			if (retries > 0) {
+				midev->nack_recovered++;
+				if (retries > midev->eid_stats.eid[dest_eid].tx_nack_retry_depth)
+					midev->eid_stats.eid[dest_eid].tx_nack_retry_depth = retries;
+			}
+			return rc;
+		}
+
+		/* Check for NACK (-ENXIO) and matching address */
+		if (rc == -ENXIO &&
+		    msg->addr == midev->nack_retry_addr &&
+		    retries < midev->nack_retries) {
+
+			if (retries == 0) {
+				MCTP_STAT_INC(midev, dest_eid, tx_nack);
+				set_bit(dest_eid, midev->eid_stats.active);
+			}
+			MCTP_STAT_INC(midev, dest_eid, tx_nack_retries);
+
+			midev->nack_total_retries++;
+			if (retries + 1 > midev->nack_max_depth)
+				midev->nack_max_depth = retries + 1;
+
+			if (midev->nack_retry_delay_us)
+				usleep_range(midev->nack_retry_delay_us,
+					     midev->nack_retry_delay_us + NACK_RETRY_DELAY_SLACK_US);
+
+			retries++;
+			continue;
+		}
+
+		/* Other error or retries exhausted */
+		if (retries > 0) {
+			midev->nack_failed++;
+			if (retries > midev->eid_stats.eid[dest_eid].tx_nack_retry_depth)
+				midev->eid_stats.eid[dest_eid].tx_nack_retry_depth = retries;
+			dev_dbg(midev->ndev->dev.parent,
+				"NACK retry exhausted after %d attempts (addr 0x%02x)\n",
+				retries, msg->addr);
+		}
+		break;
+
+	} while (1);
+
+	return rc;
+}
+
 static void mctp_i2c_xmit(struct mctp_i2c_dev *midev, struct sk_buff *skb)
 {
 	struct net_device_stats *stats = &midev->ndev->stats;
 	enum mctp_i2c_flow_state fs;
 	struct mctp_i2c_hdr *hdr;
+	struct mctp_hdr *mh;
 	struct i2c_msg msg = {0};
+	u8 dest_eid;
 	u8 *pecp;
 	int rc;
 
-	fs = mctp_i2c_get_tx_flow_state(midev, skb);
+	if (midev->flows_enabled)
+		fs = mctp_i2c_get_tx_flow_state(midev, skb);
+	else
+		fs = MCTP_I2C_TX_FLOW_NONE;
 
 	hdr = (void *)skb_mac_header(skb);
+	mh = mctp_hdr(skb);
+	dest_eid = mh->dest;
+
 	/* Sanity check that packet contents matches skb length,
 	 * and can't exceed MCTP_I2C_BUFSZ
 	 */
@@ -497,6 +598,8 @@ static void mctp_i2c_xmit(struct mctp_i2c_dev *midev, struct sk_buff *skb)
 		dev_warn_ratelimited(&midev->adapter->dev,
 				     "Bad tx length %d vs skb %u\n",
 				     hdr->byte_count + 3, skb->len);
+		MCTP_STAT_INC(midev, dest_eid, tx_drop_invalid_len);
+		trace_mctp_transport_error("i2c", midev->ndev, "tx_invalid_len", skb->len);
 		return;
 	}
 
@@ -521,7 +624,12 @@ static void mctp_i2c_xmit(struct mctp_i2c_dev *midev, struct sk_buff *skb)
 		/* no flow: full lock & unlock */
 		mctp_i2c_lock_nest(midev);
 		mctp_i2c_device_select(midev->client, midev);
-		rc = __i2c_transfer(midev->adapter, &msg, 1);
+		
+		/* ERROR INJECTION POINT: TX transfer (synchronous error) */
+		rc = mctp_i2c_error_inject_tx(midev, skb);
+		if (rc == 0)
+			rc = mctp_i2c_transfer_with_retry(midev, &msg, dest_eid);
+
 		mctp_i2c_unlock_nest(midev);
 		break;
 
@@ -535,7 +643,11 @@ static void mctp_i2c_xmit(struct mctp_i2c_dev *midev, struct sk_buff *skb)
 
 	case MCTP_I2C_TX_FLOW_EXISTING:
 		/* existing flow: we already have the lock; just tx */
-		rc = __i2c_transfer(midev->adapter, &msg, 1);
+		
+		/* ERROR INJECTION POINT: TX transfer (synchronous error) */
+		rc = mctp_i2c_error_inject_tx(midev, skb);
+		if (rc == 0)
+			rc = mctp_i2c_transfer_with_retry(midev, &msg, dest_eid);
 
 		/* on tx errors, the flow can no longer be considered valid */
 		if (rc < 0)
@@ -548,12 +660,65 @@ static void mctp_i2c_xmit(struct mctp_i2c_dev *midev, struct sk_buff *skb)
 	}
 
 	if (rc < 0) {
-		dev_warn_ratelimited(&midev->adapter->dev,
-				     "__i2c_transfer failed %d\n", rc);
-		stats->tx_errors++;
+		struct mctp_sk_key *key = NULL;
+		struct sock *sk;
+		
+		/* Report error to socket error queue
+		 * Look up socket and key. Key provides orig_payload for error reporting.
+		 * TX key existence proves this was our transaction.
+		 */
+		sk = mctp_lookup_sock_for_error(skb, midev->ndev, NULL, &key);
+		
+		if (sk) {
+			/* Pass key so error report uses orig_payload (before fragmentation) */
+			mctp_queue_error(sk, skb, -rc, midev->ndev,
+					MCTP_DIR_TX, MCTP_PHYS_BINDING_SMBUS, key);
+			sock_put(sk);
+		}
+		
+	stats->tx_errors++;
+
+	/* Track specific error types per-EID */
+	if (rc == -ENOMEM) {
+		MCTP_STAT_INC(midev, dest_eid, tx_drop_no_memory);
+	} else if (rc == -EBUSY) {
+		MCTP_STAT_INC(midev, dest_eid, tx_drop_busy);
+	} else if (rc == -ENXIO) {
+		MCTP_STAT_INC(midev, dest_eid, tx_drop_no_device);
+	} else if (rc == -ENODEV) {
+		MCTP_STAT_INC(midev, dest_eid, tx_drop_enodev);
+	} else if (rc == -EAGAIN) {
+		MCTP_STAT_INC(midev, dest_eid, tx_drop_arbitration_lost);
+	} else if (rc == -EPROTO) {
+		MCTP_STAT_INC(midev, dest_eid, tx_drop_proto_error);
+	} else if (rc == -ETIMEDOUT) {
+		MCTP_STAT_INC(midev, dest_eid, tx_drop_timeout);
+	} else if (rc == -EOPNOTSUPP) {
+		MCTP_STAT_INC(midev, dest_eid, tx_drop_eopnotsupp);
+	} else if (rc == -EINVAL) {
+		MCTP_STAT_INC(midev, dest_eid, tx_drop_einval);
+	} else if (rc == -EAFNOSUPPORT) {
+		MCTP_STAT_INC(midev, dest_eid, tx_drop_eafnosupport);
+	} else if (rc == -EBADMSG) {
+		MCTP_STAT_INC(midev, dest_eid, tx_drop_ebadmsg);
+	} else if (rc == -ESHUTDOWN) {
+		MCTP_STAT_INC(midev, dest_eid, tx_drop_eshutdown);
+	} else if (rc == -EIO) {
+		MCTP_STAT_INC(midev, dest_eid, tx_drop_eio);
+	} else {
+		/* Unexpected error - shouldn't happen with comprehensive I2C error coverage */
+		netdev_warn(midev->ndev, "MCTP I2C: Unhandled TX error code %d\n", rc);
+		MCTP_STAT_INC(midev, dest_eid, tx_drop_eio);
+	}
+		netdev_dbg(midev->ndev, "MCTP I2C: TX failed to 0x%02x, error=%d\n",
+			   hdr->dest_slave >> 1, rc);
+		trace_mctp_transport_error("i2c", midev->ndev, "i2c_transfer_failed", rc);
 	} else {
 		stats->tx_bytes += skb->len;
 		stats->tx_packets++;
+		netdev_dbg(midev->ndev, "MCTP I2C: TX success to 0x%02x, %u bytes\n",
+			   hdr->dest_slave >> 1, skb->len);
+		trace_mctp_transport_tx("i2c", midev->ndev, hdr->dest_slave >> 1, skb->len);
 	}
 }
 
@@ -619,8 +784,10 @@ static int mctp_i2c_tx_thread(void *data)
 	unsigned long flags;
 
 	for (;;) {
-		if (kthread_should_stop())
+		if (kthread_should_stop()) {
+			MCTP_STAT_INC(midev, MCTP_EID_UNKNOWN, tx_early_exit_stopped);
 			break;
+		}
 
 		spin_lock_irqsave(&midev->tx_queue.lock, flags);
 		skb = __skb_dequeue(&midev->tx_queue);
@@ -700,6 +867,182 @@ static void mctp_i2c_release_flow(struct mctp_dev *mdev,
 	}
 }
 
+/* Ethtool statistics support */
+/* Per-EID stat descriptors with abbreviated names */
+struct mctp_i2c_eid_stat_desc {
+	const char *name;
+	size_t offset;
+};
+
+#define MCTP_I2C_EID_STAT(abbrev, field) { \
+	.name = abbrev, \
+	.offset = offsetof(struct mctp_i2c_eid_stats, field) \
+}
+
+static const struct mctp_i2c_eid_stat_desc mctp_i2c_eid_stat_descs[] = {
+	/* RX stats */
+	MCTP_I2C_EID_STAT("rx_drop_invalid_cmd",        rx_drop_invalid_cmd),
+	MCTP_I2C_EID_STAT("rx_drop_no_memory",          rx_drop_no_memory),
+	MCTP_I2C_EID_STAT("rx_drop_invalid_pec",        rx_drop_invalid_pec),
+	MCTP_I2C_EID_STAT("rx_drop_fragment_error",     rx_drop_fragment_error),
+	MCTP_I2C_EID_STAT("rx_drop_not_ready",          rx_drop_not_ready),
+	MCTP_I2C_EID_STAT("rx_early_exit_no_rx",        rx_early_exit_no_rx),
+	
+	/* TX stats - I2C-specific error codes */
+	MCTP_I2C_EID_STAT("tx_drop_no_memory",          tx_drop_no_memory),
+	MCTP_I2C_EID_STAT("tx_drop_busy",               tx_drop_busy),
+	MCTP_I2C_EID_STAT("tx_drop_no_device",          tx_drop_no_device),
+	MCTP_I2C_EID_STAT("tx_drop_enodev",             tx_drop_enodev),
+	MCTP_I2C_EID_STAT("tx_drop_arbitration_lost",   tx_drop_arbitration_lost),
+	MCTP_I2C_EID_STAT("tx_drop_proto_error",        tx_drop_proto_error),
+	MCTP_I2C_EID_STAT("tx_drop_timeout",            tx_drop_timeout),
+	MCTP_I2C_EID_STAT("tx_drop_eopnotsupp",         tx_drop_eopnotsupp),
+	MCTP_I2C_EID_STAT("tx_drop_einval",             tx_drop_einval),
+	MCTP_I2C_EID_STAT("tx_drop_eafnosupport",       tx_drop_eafnosupport),
+	MCTP_I2C_EID_STAT("tx_drop_ebadmsg",            tx_drop_ebadmsg),
+	MCTP_I2C_EID_STAT("tx_drop_eshutdown",          tx_drop_eshutdown),
+	MCTP_I2C_EID_STAT("tx_drop_eio",                tx_drop_eio),
+	
+	/* TX stats - General */
+	MCTP_I2C_EID_STAT("tx_drop_invalid_len",        tx_drop_invalid_len),
+	MCTP_I2C_EID_STAT("tx_drop_queue_full",         tx_drop_queue_full),
+	MCTP_I2C_EID_STAT("tx_drop_flow_invalid",       tx_drop_flow_invalid),
+	MCTP_I2C_EID_STAT("tx_early_exit_stopped",      tx_early_exit_stopped),
+	
+	/* Retry/requeue stats */
+	MCTP_I2C_EID_STAT("tx_retries_attempted",       tx_retries_attempted),
+	MCTP_I2C_EID_STAT("tx_retry_success",           tx_retry_success),
+	MCTP_I2C_EID_STAT("tx_retry_exhausted",         tx_retry_exhausted),
+	MCTP_I2C_EID_STAT("tx_requeued",                tx_requeued),
+	MCTP_I2C_EID_STAT("tx_nack",                    tx_nack),
+	MCTP_I2C_EID_STAT("tx_nack_retries",            tx_nack_retries),
+	MCTP_I2C_EID_STAT("tx_nack_retry_depth",        tx_nack_retry_depth),
+};
+
+#define MCTP_I2C_EID_NUM_STATS ARRAY_SIZE(mctp_i2c_eid_stat_descs)
+
+/* Generate ethtool helper functions using shared macros */
+MCTP_EID_STATS_HELPERS(mctp_i2c, struct mctp_i2c_dev,
+		       struct mctp_i2c_eid_stats, mctp_i2c_eid_stat_descs)
+
+static void mctp_i2c_get_strings(struct net_device *ndev, u32 stringset,
+				 u8 *data)
+{
+	struct mctp_i2c_dev *midev = netdev_priv(ndev);
+	unsigned int i;
+	int eid;
+
+	if (stringset != ETH_SS_STATS)
+		return;
+
+	/* Output aggregate stats (computed from per-EID) */
+	for (i = 0; i < MCTP_I2C_EID_NUM_STATS; i++) {
+		snprintf(data, ETH_GSTRING_LEN, "%-30s", mctp_i2c_eid_stat_descs[i].name);
+		data += ETH_GSTRING_LEN;
+	}
+
+	/* Separator line */
+	snprintf(data, ETH_GSTRING_LEN, "                              ");
+	data += ETH_GSTRING_LEN;
+
+	/* Output per-EID stats (only for active EIDs with non-zero stats) */
+	for_each_set_bit(eid, midev->eid_stats.active, 257) {
+		struct mctp_i2c_eid_stats *es = &midev->eid_stats.eid[eid];
+		u8 *base = (u8 *)es;
+		int nz = mctp_i2c_count_eid_nonzero(midev, eid);
+
+		if (nz == 0)
+			continue;
+
+		/* EID header line with explanation
+		 * - UNKNOWN: Errors where EID could not be determined (pre-parse
+		 *   errors like invalid command codes, PEC failures, or allocation
+		 *   failures before packet parsing)
+		 * - EID_0: Valid packets with source/dest EID=0 (null/unallocated
+		 *   endpoint per MCTP spec DSP0236)
+		 * - EID_X: Normal endpoints (X = 1..253)
+		 */
+		if (eid == MCTP_EID_UNKNOWN) {
+			snprintf(data, ETH_GSTRING_LEN, "UNKNOWN: corrupted/invalid pkt");
+		} else if (eid == 0) {
+			snprintf(data, ETH_GSTRING_LEN, "EID_0: null endpoint          ");
+		} else {
+			snprintf(data, ETH_GSTRING_LEN, "EID_%-3u                       ", eid);
+		}
+		data += ETH_GSTRING_LEN;
+
+		/* Individual non-zero stats for this EID */
+		for (i = 0; i < MCTP_I2C_EID_NUM_STATS; i++) {
+			u64 val = *(u64 *)(base + mctp_i2c_eid_stat_descs[i].offset);
+			if (val != 0) {
+				snprintf(data, ETH_GSTRING_LEN, "%-30s",
+					 mctp_i2c_eid_stat_descs[i].name);
+				data += ETH_GSTRING_LEN;
+			}
+		}
+	}
+}
+
+static int mctp_i2c_get_sset_count(struct net_device *ndev, int sset)
+{
+	struct mctp_i2c_dev *midev = netdev_priv(ndev);
+
+	if (sset == ETH_SS_STATS)
+		return MCTP_I2C_EID_NUM_STATS + 1 + mctp_i2c_count_eid_stats(midev);
+		       /* aggregates */  /* separator */  /* per-EID */
+
+	return -EOPNOTSUPP;
+}
+
+static void mctp_i2c_get_ethtool_stats(struct net_device *ndev,
+				       struct ethtool_stats *stats,
+				       u64 *data)
+{
+	struct mctp_i2c_dev *midev = netdev_priv(ndev);
+	unsigned int i, idx = 0;
+	int eid;
+
+	/* Output aggregate stats (computed by summing across all EIDs) */
+	for (i = 0; i < MCTP_I2C_EID_NUM_STATS; i++) {
+		u64 total = 0;
+		
+		for_each_set_bit(eid, midev->eid_stats.active, 257) {
+			u8 *base = (u8 *)&midev->eid_stats.eid[eid];
+			total += *(u64 *)(base + mctp_i2c_eid_stat_descs[i].offset);
+		}
+		data[idx++] = total;
+	}
+
+	/* Separator (blank line in output) */
+	data[idx++] = 0;
+
+	/* Output per-EID stats (only for active EIDs with non-zero stats) */
+	for_each_set_bit(eid, midev->eid_stats.active, 257) {
+		struct mctp_i2c_eid_stats *es = &midev->eid_stats.eid[eid];
+		u8 *base = (u8 *)es;
+		int nz = mctp_i2c_count_eid_nonzero(midev, eid);
+
+		if (nz == 0)
+			continue;
+
+		/* EID header: value is sum of all stats for this EID */
+		data[idx++] = mctp_i2c_eid_stats_total(midev, eid);
+
+		/* Individual non-zero stats for this EID */
+		for (i = 0; i < MCTP_I2C_EID_NUM_STATS; i++) {
+			u64 val = *(u64 *)(base + mctp_i2c_eid_stat_descs[i].offset);
+			if (val != 0)
+				data[idx++] = val;
+		}
+	}
+}
+
+static const struct ethtool_ops mctp_i2c_ethtool_ops = {
+	.get_strings = mctp_i2c_get_strings,
+	.get_sset_count = mctp_i2c_get_sset_count,
+	.get_ethtool_stats = mctp_i2c_get_ethtool_stats,
+};
+
 static const struct net_device_ops mctp_i2c_ops = {
 	.ndo_start_xmit = mctp_i2c_start_xmit,
 	.ndo_uninit = mctp_i2c_ndo_uninit,
@@ -728,7 +1071,105 @@ static void mctp_i2c_net_setup(struct net_device *dev)
 
 	dev->netdev_ops		= &mctp_i2c_ops;
 	dev->header_ops		= &mctp_i2c_headops;
+	dev->ethtool_ops	= &mctp_i2c_ethtool_ops;
 }
+
+/* ---- sysfs attributes for NACK retry tuning ---- */
+
+static ssize_t nack_retries_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct net_device *ndev = to_net_dev(dev);
+	struct mctp_i2c_dev *midev = netdev_priv(ndev);
+
+	return sysfs_emit(buf, "%u\n", midev->nack_retries);
+}
+
+static ssize_t nack_retries_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct net_device *ndev = to_net_dev(dev);
+	struct mctp_i2c_dev *midev = netdev_priv(ndev);
+	u32 val;
+
+	if (kstrtou32(buf, 0, &val))
+		return -EINVAL;
+
+	if (val > NACK_RETRY_MAX)
+		val = NACK_RETRY_MAX;
+
+	midev->nack_retries = val;
+	return count;
+}
+static DEVICE_ATTR_RW(nack_retries);
+
+static ssize_t nack_retry_delay_us_show(struct device *dev,
+					struct device_attribute *attr, char *buf)
+{
+	struct net_device *ndev = to_net_dev(dev);
+	struct mctp_i2c_dev *midev = netdev_priv(ndev);
+
+	return sysfs_emit(buf, "%u\n", midev->nack_retry_delay_us);
+}
+
+static ssize_t nack_retry_delay_us_store(struct device *dev,
+					 struct device_attribute *attr,
+					 const char *buf, size_t count)
+{
+	struct net_device *ndev = to_net_dev(dev);
+	struct mctp_i2c_dev *midev = netdev_priv(ndev);
+	u32 val;
+
+	if (kstrtou32(buf, 0, &val))
+		return -EINVAL;
+
+	if (val > NACK_RETRY_DELAY_MAX_US)
+		val = NACK_RETRY_DELAY_MAX_US;
+
+	midev->nack_retry_delay_us = val;
+	return count;
+}
+static DEVICE_ATTR_RW(nack_retry_delay_us);
+
+static ssize_t nack_retry_addr_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct net_device *ndev = to_net_dev(dev);
+	struct mctp_i2c_dev *midev = netdev_priv(ndev);
+
+	return sysfs_emit(buf, "0x%02x\n", midev->nack_retry_addr);
+}
+
+static ssize_t nack_retry_addr_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct net_device *ndev = to_net_dev(dev);
+	struct mctp_i2c_dev *midev = netdev_priv(ndev);
+	u32 val;
+
+	if (kstrtou32(buf, 0, &val))
+		return -EINVAL;
+
+	if (val > 0x7f)
+		val = NACK_RETRY_ADDR_DISABLED;
+
+	midev->nack_retry_addr = val;
+	return count;
+}
+static DEVICE_ATTR_RW(nack_retry_addr);
+
+static struct attribute *mctp_i2c_nack_attrs[] = {
+	&dev_attr_nack_retries.attr,
+	&dev_attr_nack_retry_delay_us.attr,
+	&dev_attr_nack_retry_addr.attr,
+	NULL,
+};
+
+static const struct attribute_group mctp_i2c_nack_group = {
+	.attrs = mctp_i2c_nack_attrs,
+};
 
 /* Populates the mctp_i2c_dev priv struct for a netdev.
  * Returns an error pointer on failure.
@@ -750,6 +1191,7 @@ static struct mctp_i2c_dev *mctp_i2c_midev_init(struct net_device *dev,
 	midev->adapter = adap;
 	get_device(&mcli->client->dev);
 	midev->client = mcli;
+	midev->flows_enabled = true; /* Default to enabled */
 	INIT_LIST_HEAD(&midev->list);
 	spin_lock_init(&midev->lock);
 	midev->i2c_lock_count = 0;
@@ -770,6 +1212,30 @@ static struct mctp_i2c_dev *mctp_i2c_midev_init(struct net_device *dev,
 	/* Start the worker thread */
 	wake_up_process(midev->tx_thread);
 
+	/* Read NACK retry params from the MCTP I2C client's DT node */
+	if (mcli->client->dev.of_node) {
+		if (of_property_read_u32(mcli->client->dev.of_node, "i2c-nack-retries", &midev->nack_retries))
+			midev->nack_retries = 0;
+		else if (midev->nack_retries > NACK_RETRY_MAX)
+			midev->nack_retries = NACK_RETRY_MAX;
+
+		if (of_property_read_u32(mcli->client->dev.of_node, "i2c-nack-retry-delay-us", &midev->nack_retry_delay_us))
+			midev->nack_retry_delay_us = 0;
+		else if (midev->nack_retry_delay_us > NACK_RETRY_DELAY_MAX_US)
+			midev->nack_retry_delay_us = NACK_RETRY_DELAY_MAX_US;
+
+		if (of_property_read_u32(mcli->client->dev.of_node, "i2c-nack-retry-addr", &midev->nack_retry_addr))
+			midev->nack_retry_addr = NACK_RETRY_ADDR_DISABLED;
+		else if (midev->nack_retry_addr > 0x7f)
+			midev->nack_retry_addr = NACK_RETRY_ADDR_DISABLED;
+	} else {
+		midev->nack_retry_addr = NACK_RETRY_ADDR_DISABLED;
+	}
+
+	netdev_info(dev, "NACK retry config: retries=%u delay=%uus addr=0x%02x\n",
+		    midev->nack_retries, midev->nack_retry_delay_us,
+		    midev->nack_retry_addr);
+
 	return midev;
 }
 
@@ -786,6 +1252,8 @@ static void mctp_i2c_midev_free(struct mctp_i2c_dev *midev)
 
 	/* Unconditionally unlock on close */
 	mctp_i2c_unlock_reset(midev);
+
+	sysfs_remove_group(&midev->ndev->dev.kobj, &mctp_i2c_nack_group);
 
 	/* Remove the netdev from the parent i2c client. */
 	spin_lock_irqsave(&mcli->sel_lock, flags);
@@ -807,6 +1275,9 @@ static void mctp_i2c_midev_free(struct mctp_i2c_dev *midev)
 static void mctp_i2c_unregister(struct mctp_i2c_dev *midev)
 {
 	unsigned long flags;
+
+	/* Cleanup error injection */
+	mctp_i2c_error_inject_cleanup(midev);
 
 	/* Stop tx thread prior to unregister, it uses netif_() functions */
 	kthread_stop(midev->tx_thread);
@@ -885,13 +1356,34 @@ static int mctp_i2c_add_netdev(struct mctp_i2c_client *mcli,
 		goto err;
 	}
 
-	rc = mctp_register_netdev(ndev, &mctp_i2c_mctp_ops);
+	rc = mctp_register_netdev(ndev, &mctp_i2c_mctp_ops,
+				  MCTP_PHYS_BINDING_SMBUS);
 	if (rc < 0) {
 		dev_err(&mcli->client->dev,
 			"register netdev \"%s\" failed %d\n",
 			ndev->name, rc);
 		goto err;
 	}
+
+	if (adap->dev.of_node) {
+		u32 timeout_ms;
+
+		if (!of_property_read_u32(adap->dev.of_node,
+					  "mctp-timeout-ms", &timeout_ms)) {
+			mctp_dev_set_timeout(ndev, timeout_ms);
+		}
+
+		if (of_property_read_bool(adap->dev.of_node, "mctp-no-flows")) {
+			midev->flows_enabled = false;
+			dev_info(&mcli->client->dev, "MCTP flows disabled by DTS\n");
+		}
+	}
+
+	/* Setup error injection after netdev registration (debugfs needs the netdev name) */
+	mctp_i2c_error_inject_init(midev);
+
+	if (sysfs_create_group(&ndev->dev.kobj, &mctp_i2c_nack_group))
+		dev_warn(&mcli->client->dev, "Failed to create NACK sysfs attrs\n");
 
 	spin_lock_irqsave(&midev->lock, flags);
 	midev->allow_rx = false;
@@ -1090,6 +1582,44 @@ static struct notifier_block mctp_i2c_notifier = {
 	.notifier_call = mctp_i2c_notifier_call,
 };
 
+/* Netdevice notifier to re-attach ops after namespace change.
+ * When a netdev moves namespaces, NETDEV_UNREGISTER fires in the old ns
+ * which destroys the mctp_dev, then NETDEV_REGISTER fires in the new ns
+ * which creates a new mctp_dev but without the ops pointer.
+ * We need to re-attach the ops here.
+ */
+static int mctp_i2c_netdev_notify(struct notifier_block *nb,
+				  unsigned long event, void *ptr)
+{
+	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
+	struct mctp_dev *mdev;
+
+	if (event != NETDEV_REGISTER)
+		return NOTIFY_DONE;
+
+	/* Only handle our devices - check if this is an mctp-i2c netdev */
+	if (dev->netdev_ops != &mctp_i2c_ops)
+		return NOTIFY_DONE;
+
+	/* Get the mctp_dev and re-attach the ops */
+	rcu_read_lock();
+	mdev = __mctp_dev_get(dev);
+	if (mdev) {
+		if (!mdev->ops) {
+			mdev->ops = &mctp_i2c_mctp_ops;
+			netdev_info(dev, "re-attached mctp ops after namespace change\n");
+		}
+		mctp_dev_put(mdev);
+	}
+	rcu_read_unlock();
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block mctp_i2c_netdev_nb = {
+	.notifier_call = mctp_i2c_netdev_notify,
+};
+
 static const struct i2c_device_id mctp_i2c_id[] = {
 	{ "mctp-i2c-interface" },
 	{}
@@ -1117,12 +1647,29 @@ static __init int mctp_i2c_mod_init(void)
 	int rc;
 
 	pr_info("MCTP I2C interface driver\n");
+	
+	/* Initialize error injection infrastructure */
+	rc = mctp_i2c_error_inject_module_init();
+	if (rc)
+		pr_warn("MCTP I2C: Error injection initialization failed, continuing without it\n");
+	
 	rc = i2c_add_driver(&mctp_i2c_driver);
-	if (rc < 0)
+	if (rc < 0) {
+		mctp_i2c_error_inject_module_exit();
 		return rc;
+	}
 	rc = bus_register_notifier(&i2c_bus_type, &mctp_i2c_notifier);
 	if (rc < 0) {
 		i2c_del_driver(&mctp_i2c_driver);
+		mctp_i2c_error_inject_module_exit();
+		return rc;
+	}
+	/* Register netdev notifier to handle namespace changes */
+	rc = register_netdevice_notifier(&mctp_i2c_netdev_nb);
+	if (rc < 0) {
+		bus_unregister_notifier(&i2c_bus_type, &mctp_i2c_notifier);
+		i2c_del_driver(&mctp_i2c_driver);
+		mctp_i2c_error_inject_module_exit();
 		return rc;
 	}
 	return 0;
@@ -1132,10 +1679,12 @@ static __exit void mctp_i2c_mod_exit(void)
 {
 	int rc;
 
+	unregister_netdevice_notifier(&mctp_i2c_netdev_nb);
 	rc = bus_unregister_notifier(&i2c_bus_type, &mctp_i2c_notifier);
 	if (rc < 0)
 		pr_warn("MCTP I2C could not unregister notifier, %d\n", rc);
 	i2c_del_driver(&mctp_i2c_driver);
+	mctp_i2c_error_inject_module_exit();
 }
 
 module_init(mctp_i2c_mod_init);
