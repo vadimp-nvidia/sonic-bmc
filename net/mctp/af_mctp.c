@@ -20,6 +20,10 @@
 #define CREATE_TRACE_POINTS
 #include <trace/events/mctp.h>
 
+EXPORT_TRACEPOINT_SYMBOL_GPL(mctp_transport_tx);
+EXPORT_TRACEPOINT_SYMBOL_GPL(mctp_transport_rx);
+EXPORT_TRACEPOINT_SYMBOL_GPL(mctp_transport_error);
+
 #include "mctp-socket-error-inject.h"
 
 /* socket implementation */

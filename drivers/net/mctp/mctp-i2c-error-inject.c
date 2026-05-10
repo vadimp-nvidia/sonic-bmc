@@ -846,3 +846,5 @@ void mctp_i2c_error_inject_module_exit(void)
 	mctp_i2c_error_inject_root = NULL;
 }
 EXPORT_SYMBOL_GPL(mctp_i2c_error_inject_module_exit);
+
+MODULE_LICENSE("GPL");
