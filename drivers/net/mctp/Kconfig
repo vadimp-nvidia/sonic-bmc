@@ -47,6 +47,14 @@ config MCTP_TRANSPORT_I3C
 	  A MCTP protocol network device is created for each I3C bus
 	  having a "mctp-controller" devicetree property.
 
+config NVIDIA_AST27XX_IROT
+	tristate "NVIDIA AST27XX IRoT support"
+	depends on ARCH_ASPEED
+	help
+	  Enable support for NVIDIA AST27XX IRoT over mailbox MCTP.
+	  Select this if the BMC device tree provides a "nvidia,ast27xx,irot"
+	  node (for example mctpirot0).
+
 config MCTP_TRANSPORT_SPI
 	tristate "MCTP Over SPI Transprt"
 	help
