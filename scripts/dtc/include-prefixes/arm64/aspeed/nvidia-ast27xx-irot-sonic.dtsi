@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-2.0+
+
+/ {
+	mctpirot0 {
+		compatible = "nvidia,ast27xx,irot";
+		mboxes = <&mbox0 0>;
+		mbox-names = "irot";
+		status = "okay";
+	};
+};
+
+&mbox0 {
+	status = "okay";
+};

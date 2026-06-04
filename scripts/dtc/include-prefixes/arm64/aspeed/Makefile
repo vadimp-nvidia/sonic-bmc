@@ -34,4 +34,5 @@ dtb-$(CONFIG_ARCH_ASPEED) += \
 
 dtb-$(CONFIG_ARCH_ASPEED) += \
 	aspeed-nvidia-spc6-a1-bmc.dtb \
-	aspeed-nvidia-spc6-bmc.dtb
+	aspeed-nvidia-spc6-bmc.dtb \
+	aspeed-nvidia-spc6-bmc-openbmc.dtb
